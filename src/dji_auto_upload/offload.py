@@ -67,6 +67,23 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def resolve_target_stage(filename: str, default_base: Path) -> tuple[Path, str]:
+    """Return (stage_base_dir, category_name) based on filename prefix.
+
+    - DJI / dji_ -> (DJI_UPLOAD, "DJI")
+    - ULTRA / ultra_ -> (ULTRA_UPLOAD, "Ultra")
+    - CAM / cam_ or any other camera -> (CAMERA_UPLOAD, "Camera")
+    """
+    upper = filename.upper()
+    parent = default_base.parent
+    if upper.startswith("DJI") or filename.lower().startswith("dji_"):
+        return default_base, "DJI"
+    elif upper.startswith("ULTRA"):
+        return parent / "ULTRA_UPLOAD", "Ultra"
+    else:
+        return parent / "CAMERA_UPLOAD", "Camera"
+
+
 @dataclass
 class OffloadRun:
     config: Config
@@ -81,6 +98,7 @@ class OffloadRun:
 
     stage_base: Path = field(init=False)
     new_files_by_date: dict[date, list[FileInfo]] = field(init=False, default_factory=dict)
+    new_files_by_target: dict[tuple[Path, date], list[FileInfo]] = field(init=False, default_factory=dict)
     total_new_count: int = 0
     total_new_bytes: int = 0
     copied_ok: int = 0
@@ -122,6 +140,8 @@ class OffloadRun:
                 self._pre_copy_prune()
                 self._precheck_disk_space()
                 self._copy()
+                if self.new_files_by_date:
+                    self._classify_staged_media()
                 self._upload()
                 self._cleanup_drone()
                 ejected = self._eject()
@@ -199,23 +219,21 @@ class OffloadRun:
         total_new_count = 0
         total_new_bytes = 0
 
+        new_by_target: dict[tuple[Path, date], list[FileInfo]] = {}
         for d, files in by_date.items():
-            stage = stage_dir_for(self.stage_base, d)
-            # Give every file in the date group a collision-free staged name
-            # BEFORE deciding what is new, so the destination check uses the same
-            # name the file will actually be copied and uploaded under.
             files = assign_stage_names(files)
-            pending = []
             for fi in files:
+                t_base, _ = resolve_target_stage(fi.staged, self.stage_base)
+                stage = stage_dir_for(t_base, d)
                 dest = stage / fi.staged
                 if not dest.exists() or dest.stat().st_size != fi.size:
-                    pending.append(fi)
+                    new_by_target.setdefault((t_base, d), []).append(fi)
+                    new_by_date.setdefault(d, []).append(fi)
                     total_new_count += 1
                     total_new_bytes += fi.size
-            if pending:
-                new_by_date[d] = pending
 
         self.new_files_by_date = new_by_date
+        self.new_files_by_target = new_by_target
         self.total_new_count = total_new_count
         self.total_new_bytes = total_new_bytes
         self._publish(
@@ -295,8 +313,9 @@ class OffloadRun:
                 current=f"{_mb(copied_bytes)} / {_mb(total_bytes)} copied",
             )
 
-        for d, files in self.new_files_by_date.items():
-            stage = stage_dir_for(self.stage_base, d)
+        for (t_base, d), files in self.new_files_by_target.items():
+            stage = stage_dir_for(t_base, d)
+            stage.mkdir(parents=True, exist_ok=True)
             try:
                 result = copy_files(
                     files,
@@ -320,17 +339,65 @@ class OffloadRun:
         total_files = 0
         total_mb = 0
         dates = sorted(self.new_files_by_date.keys())
-        for d in dates:
-            stage = stage_dir_for(self.stage_base, d)
-            for f in stage.iterdir():
-                if f.is_file() and not f.name.startswith("."):
-                    total_files += 1
-                    total_mb += f.stat().st_size // 1024 // 1024
+        for (t_base, d) in self.new_files_by_target.keys():
+            stage = stage_dir_for(t_base, d)
+            if stage.is_dir():
+                for f in stage.iterdir():
+                    if f.is_file() and not f.name.startswith("."):
+                        total_files += 1
+                        total_mb += f.stat().st_size // 1024 // 1024
         self.notifier.send(
             "done_copy",
             f"✅ Local copy done. <b>{total_files}</b> file(s), {total_mb} MB on disk "
             f"across {len(dates)} date(s).",
         )
+        desktop.notify(
+            "DJI Auto Upload — Files Copied",
+            f"All {total_files} file(s) ({total_mb} MB) are safe on your hard drive. Safe to unplug the drive now!",
+        )
+
+    def _classify_staged_media(self) -> None:
+        """Run photo-organizer classify on each newly copied date stage folder."""
+        if not self.new_files_by_date:
+            return
+        log.info("stage=classify_staged_media dates=%d", len(self.new_files_by_date))
+        try:
+            import csv
+
+            photo_org_dir = Path(r"C:\Projects\photo-organizer")
+            if photo_org_dir.exists() and str(photo_org_dir) not in sys.path:
+                sys.path.insert(0, str(photo_org_dir))
+            import classify_photos  # type: ignore
+
+            for (t_base, d) in sorted(self.new_files_by_target.keys()):
+                stage = stage_dir_for(t_base, d)
+                if stage.is_dir():
+                    log.info("Classifying staged media in %s", stage)
+                    report = classify_photos.run(
+                        source=str(stage),
+                        dest=str(stage),
+                        contact_sheet=True,
+                        sync_digup=True,
+                    )
+                    if report and Path(report).is_file():
+                        with open(report, encoding="utf-8", newline="") as fh:
+                            for row in csv.DictReader(fh):
+                                fname = Path(row.get("original_path", "")).name
+                                cam = row.get("camera_model") or "unknown"
+                                verified = row.get("camera_verified") == "dji"
+                                shot = row.get("dji_shot") or ""
+                                desc = row.get("description") or ""
+                                log.info(
+                                    "media=%s camera=%s dji_verified=%s shot=%s desc=%s",
+                                    fname, cam, verified, shot, desc,
+                                )
+                                if row.get("media_type") == "video" and not verified:
+                                    log.warning(
+                                        "Staged video %s does not have DJI camera metadata (camera=%s)",
+                                        fname, cam,
+                                    )
+        except Exception as exc:
+            log.warning("classify hook skipped: %s", exc)
 
     def _upload(self) -> None:
         if not self.config.remote.enabled:
@@ -355,53 +422,64 @@ class OffloadRun:
                 remote_name,
             )
 
-        all_dates = [d.name for d in existing_stage_dirs(self.stage_base)]
+        stage_bases = [self.stage_base]
+        for extra in ["ULTRA_UPLOAD", "CAMERA_UPLOAD"]:
+            extra_dir = self.stage_base.parent / extra
+            if extra_dir.is_dir() and extra_dir not in stage_bases:
+                stage_bases.append(extra_dir)
+
         ok: list[str] = []
         fail_reason = ""
         skipped: list[str] = []
         failed: list[tuple[str, int, int, int]] = []
 
-        # First pass: figure out what to upload per date.
-        per_date: dict[str, list[str]] = {}
-        for d_name in all_dates:
-            stage = self.stage_base / d_name
-            pending = files_needing_upload(stage)
-            if pending:
-                per_date[d_name] = pending
-            else:
-                skipped.append(f"DJI-{d_name}")
+        # (stage_dir, d_name, basenames, remote_path, album_label)
+        per_batch: list[tuple[Path, str, list[str], str, str]] = []
+        total_albums_count = 0
+        for base in stage_bases:
+            is_ultra = base.name.upper() == "ULTRA_UPLOAD"
+            is_cam = base.name.upper() == "CAMERA_UPLOAD"
+            cat_label = "Ultra" if is_ultra else ("Camera" if is_cam else "DJI")
+            for d in existing_stage_dirs(base):
+                total_albums_count += 1
+                d_name = d.name
+                pending = files_needing_upload(d)
+                if pending:
+                    if is_ultra:
+                        remote_path = f"Ultra/{d_name}"
+                    elif is_cam:
+                        remote_path = f"Camera/{d_name}"
+                    else:
+                        remote_path = self.config.remote.path_template.format(date=d_name)
+                    per_batch.append((d, d_name, pending, remote_path, f"{cat_label}-{d_name}"))
+                else:
+                    skipped.append(f"{cat_label}-{d_name}")
 
-        if not per_date:
+        if not per_batch:
             self.notifier.send(
                 "info",
-                f"☁️ Nothing to upload — all <b>{len(all_dates)}</b> album(s) already uploaded.",
+                f"☁️ Nothing to upload — all <b>{total_albums_count}</b> album(s) already uploaded.",
             )
             return
 
-        total = sum(len(v) for v in per_date.values())
-        summary = ", ".join(f"DJI-{d} ({len(per_date[d])})" for d in sorted(per_date))
+        total = sum(len(b[2]) for b in per_batch)
+        summary = ", ".join(f"{b[4]} ({len(b[2])})" for b in per_batch)
         self.notifier.send(
             "upload",
-            f"☁️ Uploading <b>{total}</b> file(s) across {len(per_date)} of "
-            f"{len(all_dates)} album(s): {summary}",
+            f"☁️ Uploading <b>{total}</b> file(s) across {len(per_batch)} of "
+            f"{total_albums_count} album(s): {summary}",
         )
 
-        # Upload occupies the back half of the bar when a copy also ran; the
-        # whole bar when everything was already staged.
         base_pct = 50.0 if self.total_new_count else 0.0
         span = 100.0 - base_pct
         albums_done = 0
 
         def _upload_progress(st: UploadStats) -> None:
-            # rclone reports progress for the whole batch, so scale it into this
-            # album's slice of the run.
-            share = span / max(1, len(per_date))
+            share = span / max(1, len(per_batch))
             pct = base_pct + albums_done * share + (st.percent / 100.0) * share
             self._publish(percent=round(min(100.0, pct), 1), current=st.human())
 
-        for d_name, basenames in per_date.items():
-            stage = self.stage_base / d_name
-            remote_path = self.config.remote.path_template.format(date=d_name)
+        for stage, d_name, basenames, remote_path, album in per_batch:
             result = upload_files(
                 stage,
                 basenames,
@@ -411,7 +489,6 @@ class OffloadRun:
                 on_progress=_upload_progress,
             )
             albums_done += 1
-            album = f"DJI-{d_name}"
             # Ledger every confirmed file, even from a partially-failed batch —
             # the per-file dedup is what keeps Google Photos duplicate-free.
             # append_uploaded stamps each with its size and refuses to record a
@@ -432,7 +509,7 @@ class OffloadRun:
                 done_albums.append(album)
             self._publish(
                 albums=done_albums,
-                percent=round(min(100.0, base_pct + albums_done * (span / max(1, len(per_date)))), 1),
+                percent=round(min(100.0, base_pct + albums_done * (span / max(1, len(per_batch)))), 1),
             )
 
         if failed:

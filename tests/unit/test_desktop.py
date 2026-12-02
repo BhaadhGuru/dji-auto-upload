@@ -93,3 +93,19 @@ def test_macos_uses_osascript_for_both_channels(monkeypatch: pytest.MonkeyPatch)
     assert seen[0][0] == "osascript" and "display notification" in seen[0][2]
     assert seen[1][0] == "osascript" and "Terminal" in seen[1][2]
     assert "watch-run" in seen[1][2]
+
+def test_windows_uses_powershell_toast(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[list[str]] = []
+
+    class R:
+        returncode = 0
+
+    monkeypatch.setattr(desktop.sys, "platform", "win32")
+    monkeypatch.setattr(
+        desktop.subprocess, "run", lambda argv, **kw: (seen.append(argv), R())[1]
+    )
+    assert desktop.notify("DJI", "Copy complete") is True
+    assert len(seen) == 1
+    assert seen[0][0] == "powershell"
+    assert "ToastNotificationManager" in seen[0][4]
+

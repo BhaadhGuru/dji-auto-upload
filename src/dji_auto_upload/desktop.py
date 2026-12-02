@@ -96,9 +96,35 @@ def notify(title: str, message: str) -> bool:
             return _macos_notify(title, message)
         if sys.platform.startswith("linux"):
             return _linux_notify(title, message)
+        if sys.platform == "win32":
+            return _windows_notify(title, message)
     except Exception as exc:  # pragma: no cover - defensive
         log.debug("desktop notify failed: %s", exc)
     return False
+
+
+def _windows_notify(title: str, message: str) -> bool:
+    ps = (
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; "
+        "$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); "
+        "$nodes = $template.GetElementsByTagName('text'); "
+        "$nodes.Item(0).AppendChild($template.CreateTextNode($env:DJI_TOAST_TITLE)) | Out-Null; "
+        "$nodes.Item(1).AppendChild($template.CreateTextNode($env:DJI_TOAST_MSG)) | Out-Null; "
+        "$toast = [Windows.UI.Notifications.ToastNotification]::new($template); "
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)"
+    )
+    env = {**os.environ, "DJI_TOAST_TITLE": title, "DJI_TOAST_MSG": message}
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def _macos_notify(title: str, message: str) -> bool:

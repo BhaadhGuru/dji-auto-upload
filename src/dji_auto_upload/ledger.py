@@ -125,7 +125,7 @@ def files_needing_upload(stage_dir: Path) -> list[str]:
     entries = read_entries(stage_dir)
     pending = []
     for f in sorted(stage_dir.iterdir()):
-        if not f.is_file() or f.name.startswith(".") or f.name.endswith(".part"):
+        if not f.is_file() or f.name.startswith(".") or f.name.startswith("_") or f.name.endswith(".part"):
             continue
         try:
             size = f.stat().st_size

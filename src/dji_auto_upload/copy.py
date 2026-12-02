@@ -74,8 +74,12 @@ def copy_one(
     except OSError as exc:
         if part.exists():
             part.unlink(missing_ok=True)
-        # On Linux, an unplugged drone manifests as EIO/ENXIO partway through.
-        if not src.path.exists():
+        # On Linux/Windows, an unplugged or glitched device manifests as EIO/ENXIO/WinError 87 partway through.
+        try:
+            still_exists = src.path.exists()
+        except OSError:
+            still_exists = False
+        if not still_exists:
             raise DroneDisconnected(f"source unreachable mid-copy: {src.path}") from exc
         raise CopyError(f"copy {src.path} → {dest} failed: {exc}") from exc
 
